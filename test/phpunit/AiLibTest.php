@@ -903,7 +903,7 @@ class AiLibTest extends CommonClassTest
 		$wrapped = aiIntentWithFullToolNames(array('tool' => 'ask_for_confirmation', 'arguments' => array('original_intent' => array('tool' => 'thirdparties_update'))), $names);
 		$this->assertSame('ask_for_confirmation', $wrapped['tool']);
 		$this->assertSame('api_thirdparties_update', $wrapped['arguments']['original_intent']['tool']);
-		$this->assertSame('navigate_to_page', aiFullToolName('navigate_to_page', $names), 'A known name is kept');
+		$this->assertSame('navigate_to_page', aiFullToolName('navigate_to_page', array('navigate_to_page', 'api_navigate_to_page')), 'A known name is kept, even when an api_ tool of that name exists');
 		$this->assertSame('list_products', aiFullToolName('list_products', $names), 'No api_ name: kept, refused later');
 	}
 }

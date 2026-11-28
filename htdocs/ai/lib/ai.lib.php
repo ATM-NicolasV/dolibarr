@@ -4051,7 +4051,9 @@ function aiValidToolNames(array $allTools, array $userTools, array $sentNames, b
  */
 function aiIntentWithFullToolNames(array $intent, array $toolNames): array
 {
-	$intent['tool'] = aiFullToolName((string) ($intent['tool'] ?? ''), $toolNames);
+	if (is_string($intent['tool'] ?? null)) {
+		$intent['tool'] = aiFullToolName($intent['tool'], $toolNames);
+	}
 	if (is_array($intent['arguments']['original_intent'] ?? null) && is_string($intent['arguments']['original_intent']['tool'] ?? null)) {
 		$intent['arguments']['original_intent']['tool'] = aiFullToolName($intent['arguments']['original_intent']['tool'], $toolNames);
 	}
