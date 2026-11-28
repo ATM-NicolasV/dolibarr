@@ -1343,8 +1343,7 @@ try {
 					// The chat posts the question again with these objects and tools, without counting a followup round.
 					$finalResponse = json_decode(aiLoadToolsAnswer($askedObjects, $askedTools), true);
 					ai_log_request($db, $user, $query, $finalResponse, $providerUsed, microtime(true) - $startTime, 1.0, 'load_tools', $errorDetails, $rawRequestLog, $rawResponseLog, $usageContext);
-					ob_end_clean();
-					echo json_encode($finalResponse);
+					aiOutputIntent($finalResponse, $requestKey, (int) $user->id);
 					exit;
 				}
 
