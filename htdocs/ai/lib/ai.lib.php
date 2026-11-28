@@ -3804,7 +3804,7 @@ function aiCatalogFirstDateLine(string $timezone, int $now): string
  *
  * @param	string							$query		Query of the user
  * @param	string							$element	Element of the card open in the page, validated (empty when none)
- * @param	array<int,array{role:string,text:string}>	$turns	Turns before the question, without the result of a search of its followup rounds
+ * @param	array<int,array{role:string,text:string,sent?:bool}>	$turns	Turns before the question, without the result of a search of its followup rounds
  * @param	Translate						$langs		Language of the user
  * @param	array<int,array<string,mixed>>	$tools		Tools the user may use, with the words naming their objects
  * @param	bool							$isLatin	False when the query is not in a Latin script
@@ -3814,6 +3814,13 @@ function aiCatalogFirstObjectsLine(string $query, string $element, array $turns,
 {
 	if (getDolGlobalString('AI_DISABLE_TOOLS_BY_OBJECT')) {
 		return '';
+	}
+
+	foreach ($turns as $index => $turn) {
+		if (!empty($turn['sent'])) {
+			// Must match the tail parse_intent.php appends to the question: rules, date and hints are not the user's words.
+			$turns[$index]['text'] = explode("\n\n## Date\n", $turn['text'], 2)[0];
+		}
 	}
 
 	$objects = array_values(array_unique(array_merge(

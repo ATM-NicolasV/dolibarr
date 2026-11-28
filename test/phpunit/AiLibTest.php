@@ -236,6 +236,13 @@ class AiLibTest extends CommonClassTest
 		$this->assertSame('', aiCatalogFirstObjectsLine('bonjour', '', array(), $langs, $tools));
 		$this->assertSame('', aiCatalogFirstObjectsLine('les tiers, les factures, les commandes, les contacts, les produits', '', array(), $langs, $tools), 'More objects than a load_tools may ask: no line');
 
+		$replayed = array(
+			array('role' => 'user', 'text' => "quel est son numéro de téléphone ?\n\n## Date\nCurrent date.\nObjects found in the question: contacts, thirdparties.\n\n## Rules\n* the user asked for a search", 'sent' => true),
+			array('role' => 'assistant', 'text' => '(no answer)'),
+		);
+		$this->assertSame('', aiCatalogFirstObjectsLine('bonjour', '', $replayed, $langs, $tools), 'The tail of a replayed question is not the words of the user');
+		$this->assertSame('Objects found in the question: invoices.', aiCatalogFirstObjectsLine('crée une facture', '', $replayed, $langs, $tools));
+
 		$conf->global->AI_DISABLE_TOOLS_BY_OBJECT = 1;
 		$this->assertSame('', aiCatalogFirstObjectsLine($question, '', array(), $langs, $tools));
 		unset($conf->global->AI_DISABLE_TOOLS_BY_OBJECT);
