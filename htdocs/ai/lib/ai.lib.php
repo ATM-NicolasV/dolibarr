@@ -3770,7 +3770,7 @@ function aiLoadToolsAnswer(array $objects, array $tools): string
 function aiCatalogFirstToolsMessage(array $toolsForLLM): string
 {
 	if (empty($toolsForLLM)) {
-		return "The tools you asked are already listed above. Now act on the LAST question of the user with one of them, or answer with respond_to_user.";
+		return "The tools you asked are already listed in the system prompt. Now act on the LAST question of the user with one of them, or answer with respond_to_user.";
 	}
 
 	return "## Tools:\n".json_encode($toolsForLLM, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n\nThese are the tools you asked. Now act on the LAST question of the user with one of them, or answer with respond_to_user.";
@@ -3847,24 +3847,25 @@ function aiCatalogFirstWarmupMessages(): array
 
 /**
  * Return the messages of a round of the AI assistant when the catalog goes first. Each round only appends to the messages of the round before:
- * the opening turns (aiConversationOpening()), the past turns, the question with its context, then each load_tools answer and the tools it gave,
+ * the opening turns (aiConversationOpening()), the past turns, the question with its context, then the load_tools answer and the tools asked,
  * then one result and one step instruction per followup round.
  * A local model with sliding window attention (llama.cpp) reuses its cache only for a prompt that extends the previous one.
  *
  * @param	array<int,array{role:string,text:string}>	$pastTurns			Turns before the question
  * @param	string										$question			Question, with its date, context and rules
- * @param	array<int,array{answer:string,tools:string}>	$loads			load_tools answers (aiLoadToolsAnswer()) and the tools they gave (aiCatalogFirstToolsMessage()), in order (aiCatalogFirstLoads())
+ * @param	string										$loadToolsAnswer	load_tools answer (aiLoadToolsAnswer()), '' before it
+ * @param	string										$toolsMessage		Tools asked (aiCatalogFirstToolsMessage()), '' before load_tools
  * @param	string[]									$results			Result of the search of each followup round, as an assistant turn
  * @param	array<int,array{mime:string,data:string}>	$attachments		Files of the question, kept on its turn in every round
  * @return	array{history:array<int,array{role:string,text:string,attachments?:array<int,array{mime:string,data:string}>}>,user:string,attachments:array<int,array{mime:string,data:string}>}	Turns before the last message, the last message and its files
  */
-function aiCatalogFirstMessages(array $pastTurns, string $question, array $loads, array $results, array $attachments = array()): array
+function aiCatalogFirstMessages(array $pastTurns, string $question, string $loadToolsAnswer, string $toolsMessage, array $results, array $attachments = array()): array
 {
 	$turns = array_merge(aiConversationOpening(), $pastTurns);
 	$turns[] = array('role' => 'user', 'text' => $question, 'attachments' => $attachments);
-	foreach ($loads as $load) {
-		$turns[] = array('role' => 'assistant', 'text' => $load['answer']);
-		$turns[] = array('role' => 'user', 'text' => $load['tools']);
+	if ($loadToolsAnswer !== '') {
+		$turns[] = array('role' => 'assistant', 'text' => $loadToolsAnswer);
+		$turns[] = array('role' => 'user', 'text' => $toolsMessage);
 	}
 	foreach (array_values($results) as $index => $result) {
 		$turns[] = array('role' => 'assistant', 'text' => $result);
@@ -3879,83 +3880,6 @@ function aiCatalogFirstMessages(array $pastTurns, string $question, array $loads
 	}, $turns);
 
 	return array('history' => $turns, 'user' => $last['text'], 'attachments' => (array) ($last['attachments'] ?? array()));
-}
-
-/**
- * Return the tools sent with the question when the catalog goes first, as if the model had asked them with load_tools: those of the objects
- * the code finds (mode 'objects' of aiSelectTools()) and those whose fields the question names (aiQueryFieldObjects()), when they are aiLoadToolsMaxObjects() at most, else none
- *
- * @param	array<int,array<string,mixed>>	$tools		Tools the user may use, with the words naming their objects
- * @param	array{query?:string,element?:string,turns?:array<int,array{role:string,text:string}>,latin?:bool}	$signals	Question, element of the open card, turns before the question, false when the question is not in a Latin script; the same in every round of the question
- * @param	string[]						$baseNames	Names of the tools sent in every round (aiCatalogFirstBaseTools())
- * @param	Translate						$langs		Language of the user
- * @return	array{objects:string[],names:string[],load:array{answer:string,tools:string}|null}	Objects, names of their tools not in $baseNames, and the load for aiCatalogFirstLoads(), null when none
- */
-function aiCatalogFirstPreload(array $tools, array $signals, array $baseNames, Translate $langs): array
-{
-	$signals = array_merge($signals, array('requested' => array(), 'requested_tools' => array(), 'catalog_first' => false));
-	$selection = aiSelectTools($tools, $signals, array(), 0, $langs);
-	$objects = array();
-	if ($selection['mode'] === 'objects') {
-		// Preload only: the field words add their objects even when another layer found some.
-		$objects = array_values(array_unique(array_merge($selection['objects'], aiQueryFieldObjects((string) ($signals['query'] ?? ''), $langs, $tools, (bool) ($signals['latin'] ?? true)))));
-	}
-	if (count($objects) > aiLoadToolsMaxObjects()) {
-		$objects = array();
-	}
-
-	return array_merge(array('objects' => $objects), aiCatalogFirstObjectsLoad($tools, $objects, $baseNames));
-}
-
-/**
- * Return the preload of the tools of objects when the catalog goes first (aiCatalogFirstPreload()), also to replay it after its question
- * in the past turns (aiCatalogFirstPastTurns()): the same objects and tools give the same bytes
- *
- * @param	array<int,array<string,mixed>>	$tools		Tools the user may use
- * @param	string[]						$objects	Objects preloaded
- * @param	string[]						$baseNames	Names of the tools sent in every round (aiCatalogFirstBaseTools())
- * @return	array{names:string[],load:array{answer:string,tools:string}|null}	Names of the tools of the objects not in $baseNames, and the load for aiCatalogFirstLoads(), null when none
- */
-function aiCatalogFirstObjectsLoad(array $tools, array $objects, array $baseNames): array
-{
-	if (empty($objects)) {
-		return array('names' => array(), 'load' => null);
-	}
-	$preloaded = array();
-	foreach (sortAiToolsByObjectBlock(filterToolsByObjects($tools, $objects, array())) as $tool) {
-		if (!in_array($tool['name'] ?? '', $baseNames, true)) {
-			$preloaded[] = $tool;
-		}
-	}
-	$message = aiCatalogFirstToolsMessage(cleanToolSchemaForLLM($preloaded, aiToolsAreLargeSchema($preloaded)));
-
-	return array(
-		'names' => array_column($preloaded, 'name'),
-		'load' => array('answer' => aiLoadToolsAnswer($objects, array()), 'tools' => $message),
-	);
-}
-
-/**
- * Return the loads of the tools of a round when the catalog goes first, for aiCatalogFirstMessages(): the preload of the code first,
- * then the load_tools of the model, which the preload does not count as
- *
- * @param	array{answer:string,tools:string}|null	$preload		Load of aiCatalogFirstPreload(), null when none
- * @param	string[]								$loadedObjects	Objects asked with load_tools (aiLoadToolsObjects())
- * @param	string[]								$loadedTools	Tools asked with load_tools (aiLoadToolsNames())
- * @param	string									$toolsMessage	Tools they gave (aiCatalogFirstToolsMessage()), '' before load_tools
- * @return	array<int,array{answer:string,tools:string}>
- */
-function aiCatalogFirstLoads(?array $preload, array $loadedObjects, array $loadedTools, string $toolsMessage): array
-{
-	$loads = array();
-	if ($preload !== null) {
-		$loads[] = $preload;
-	}
-	if ($toolsMessage !== '') {
-		$loads[] = array('answer' => aiLoadToolsAnswer($loadedObjects, $loadedTools), 'tools' => $toolsMessage);
-	}
-
-	return $loads;
 }
 
 /**
@@ -4011,21 +3935,20 @@ function aiSentQuestionKey(int $conversationId, string $typed): string
  * to send it again the same way as a past turn of the next questions. Not kept when masked by the privacy guard (its values could not
  * be restored in a later request), with a document, or over 8 KB.
  *
- * @param	string		$key			Key of the question (aiSentQuestionKey())
- * @param	string		$message		Message sent to the model
- * @param	bool		$masked			True when the privacy guard masked the question
- * @param	bool		$hasDocuments	True when documents are attached to the question
- * @param	string[]	$objects		Objects whose tools were preloaded after the question (aiCatalogFirstPreload())
+ * @param	string	$key			Key of the question (aiSentQuestionKey())
+ * @param	string	$message		Message sent to the model
+ * @param	bool	$masked			True when the privacy guard masked the question
+ * @param	bool	$hasDocuments	True when documents are attached to the question
  * @return	void
  */
-function aiRememberSentQuestion(string $key, string $message, bool $masked, bool $hasDocuments, array $objects = array()): void
+function aiRememberSentQuestion(string $key, string $message, bool $masked, bool $hasDocuments): void
 {
 	if ($masked || $hasDocuments || strlen($message) > 8192) {
 		return;
 	}
 	$sent = (array) ($_SESSION['ai_sent_questions'] ?? array());
 	unset($sent[$key]);
-	$sent[$key] = array('message' => $message, 'objects' => array_values($objects));
+	$sent[$key] = $message;
 	$_SESSION['ai_sent_questions'] = array_slice($sent, -50, null, true);
 }
 
@@ -4033,50 +3956,34 @@ function aiRememberSentQuestion(string $key, string $message, bool $masked, bool
  * Return the messages kept by aiRememberSentQuestion(), none under the privacy guard
  *
  * @param	bool	$masked	True when the privacy guard is on
- * @return	array<string,array{message:string,objects:string[]}>	Messages and preloaded objects by key
+ * @return	array<string,string>	Messages by key
  */
 function aiSentQuestions(bool $masked): array
 {
-	$sent = array();
-	foreach ($masked ? array() : (array) ($_SESSION['ai_sent_questions'] ?? array()) as $key => $value) {
-		if (is_array($value) && is_string($value['message'] ?? null)) {
-			$sent[(string) $key] = array('message' => $value['message'], 'objects' => array_values(array_filter((array) ($value['objects'] ?? array()), 'is_string')));
-		}
-	}
-
-	return $sent;
+	return $masked ? array() : (array) ($_SESSION['ai_sent_questions'] ?? array());
 }
 
 /**
  * Return the past turns of a question when the catalog goes first: a question asked in this session gets back the message it was sent in,
- * then its preload (aiCatalogFirstObjectsLoad()), all flagged 'sent'; a question without answer is followed by aiNoAnswerTurn();
- * the other turns stay as stored
+ * flagged 'sent', a question without answer is followed by aiNoAnswerTurn(); the other turns stay as stored
  *
  * @param	array<int,array{role:string,text:string}>	$turns			Past turns (aiChatHistoryTurns())
- * @param	array<string,array{message:string,objects:string[]}>	$sentQuestions	Messages and preloaded objects by key (aiSentQuestions())
+ * @param	array<string,string>						$sentQuestions	Messages by key (aiSentQuestions())
  * @param	int											$conversationId	Conversation of the turns
  * @param	bool										$searchResult	True when the last turn is the result of the search of a followup round, kept last as it is
- * @param	array<int,array<string,mixed>>				$tools			Tools the user may use, to rebuild the preloads
- * @param	string[]									$baseNames		Names of the tools sent in every round (aiCatalogFirstBaseTools())
  * @return	array<int,array{role:string,text:string,sent?:bool}>
  */
-function aiCatalogFirstPastTurns(array $turns, array $sentQuestions, int $conversationId, bool $searchResult = false, array $tools = array(), array $baseNames = array()): array
+function aiCatalogFirstPastTurns(array $turns, array $sentQuestions, int $conversationId, bool $searchResult = false): array
 {
 	$turns = array_values($turns);
 	$lastTurn = ($searchResult && !empty($turns)) ? array_pop($turns) : null;
 	$pastTurns = array();
 	foreach ($turns as $index => $turn) {
 		$key = aiSentQuestionKey($conversationId, $turn['text']);
-		$load = null;
 		if ($turn['role'] === 'user' && isset($sentQuestions[$key])) {
-			$turn = array('role' => 'user', 'text' => $sentQuestions[$key]['message'], 'sent' => true);
-			$load = aiCatalogFirstObjectsLoad($tools, $sentQuestions[$key]['objects'], $baseNames)['load'];
+			$turn = array('role' => 'user', 'text' => $sentQuestions[$key], 'sent' => true);
 		}
 		$pastTurns[] = $turn;
-		if ($load !== null) {
-			$pastTurns[] = array('role' => 'assistant', 'text' => $load['answer'], 'sent' => true);
-			$pastTurns[] = array('role' => 'user', 'text' => $load['tools'], 'sent' => true);
-		}
 		$next = $turns[$index + 1] ?? null;
 		if ($turn['role'] === 'user' && ($next === null || $next['role'] !== 'assistant')) {
 			$pastTurns[] = array('role' => 'assistant', 'text' => aiNoAnswerTurn());
