@@ -641,6 +641,7 @@ class AiLibTest extends CommonClassTest
 		$loadToolsAnswer = aiLoadToolsAnswer(array(), array('api_contacts_create'));
 		$this->assertSame('{"tool":"load_tools","arguments":{"objects":[],"tools":["api_contacts_create"]}}', $loadToolsAnswer);
 		$toolsMessage = aiCatalogFirstToolsMessage(array(array('name' => 'api_contacts_create', 'description' => 'Create a contact', 'parameters' => array())));
+		$loads = array(array('answer' => $loadToolsAnswer, 'tools' => $toolsMessage));
 		$this->assertStringStartsWith("## Tools:\n[{\"name\":\"api_contacts_create\"", $toolsMessage);
 
 		$opening = array(
@@ -648,16 +649,16 @@ class AiLibTest extends CommonClassTest
 			array('role' => 'assistant', 'text' => '{"tool":"respond_to_user","arguments":{"message":"Ready."}}'),
 		);
 		$this->assertSame($opening, aiConversationOpening());
-		$round1 = aiCatalogFirstMessages($past, $question, '', '', array());
+		$round1 = aiCatalogFirstMessages($past, $question, array(), array());
 		$this->assertSame(array('history' => array_merge($opening, $past), 'user' => $question, 'attachments' => array()), $round1, 'Every conversation starts with the same opening turns');
-		$this->assertSame(aiCatalogFirstMessages($past, $question, '', '', array()), $round1);
-		$round2 = aiCatalogFirstMessages($past, $question, $loadToolsAnswer, $toolsMessage, array());
+		$this->assertSame(aiCatalogFirstMessages($past, $question, array(), array()), $round1);
+		$round2 = aiCatalogFirstMessages($past, $question, $loads, array());
 		$this->assertSame($flatten($round1), array_slice($flatten($round2), 0, count($flatten($round1))), 'Round 2 only appends to round 1: a model with sliding window attention reuses its cache only then');
 		$this->assertSame($toolsMessage, $round2['user']);
-		$step2 = aiCatalogFirstMessages($past, $question, $loadToolsAnswer, $toolsMessage, array('Done: api_thirdparties_list returned [{"id":3}]'));
+		$step2 = aiCatalogFirstMessages($past, $question, $loads, array('Done: api_thirdparties_list returned [{"id":3}]'));
 		$this->assertSame($flatten($round2), array_slice($flatten($step2), 0, count($flatten($round2))), 'A followup round only appends too');
 		$this->assertSame(aiFollowupStepText(1), $step2['user']);
-		$step3 = aiCatalogFirstMessages($past, $question, $loadToolsAnswer, $toolsMessage, array('Done: api_thirdparties_list returned [{"id":3}]', 'Done: api_contacts_list returned []'));
+		$step3 = aiCatalogFirstMessages($past, $question, $loads, array('Done: api_thirdparties_list returned [{"id":3}]', 'Done: api_contacts_list returned []'));
 		$this->assertSame($flatten($step2), array_slice($flatten($step3), 0, count($flatten($step2))));
 		$this->assertSame(aiFollowupStepText(2), $step3['user']);
 		$this->assertStringContainsString('LAST STEP', aiFollowupStepText(2));
@@ -665,14 +666,89 @@ class AiLibTest extends CommonClassTest
 
 		$this->assertStringNotContainsString('## Tools:', aiCatalogFirstToolsMessage(array()), 'No empty tool list when every tool asked was already sent');
 		$attachments = array(array('mime' => 'image/png', 'data' => 'iVBORw0KGgo='));
-		$round1WithFile = aiCatalogFirstMessages($past, $question, '', '', array(), $attachments);
+		$round1WithFile = aiCatalogFirstMessages($past, $question, array(), array(), $attachments);
 		$this->assertSame($attachments, $round1WithFile['attachments'], 'Round 1: the files go with the question, the last message');
-		$round2WithFile = aiCatalogFirstMessages($past, $question, $loadToolsAnswer, $toolsMessage, array(), $attachments);
+		$round2WithFile = aiCatalogFirstMessages($past, $question, $loads, array(), $attachments);
 		$this->assertSame(array(), $round2WithFile['attachments']);
 		$this->assertSame($attachments, $round2WithFile['history'][count($opening) + count($past)]['attachments'], 'Round 2: the files stay on the question turn, so round 2 extends round 1');
 
-		$nextQuestion = aiCatalogFirstMessages(array_merge(array_slice($flatten($step3), count($opening)), array(array('role' => 'assistant', 'text' => 'Done: api_contacts_create returned {"id":9}'))), 'et son téléphone ?', '', '', array());
+		$nextQuestion = aiCatalogFirstMessages(array_merge(array_slice($flatten($step3), count($opening)), array(array('role' => 'assistant', 'text' => 'Done: api_contacts_create returned {"id":9}'))), 'et son téléphone ?', array(), array());
 		$this->assertSame($flatten($step3), array_slice($flatten($nextQuestion), 0, count($flatten($step3))), 'With the whole conversation as past turns, the next question appends too');
+	}
+
+	/**
+	 * testAiCatalogFirstPreload
+	 *
+	 * @return void
+	 */
+	public function testAiCatalogFirstPreload()
+	{
+		global $conf, $db, $user;
+
+		$bridge = new ToolApiBridge($db, $user, $conf);
+		$tools = array_merge($bridge->getDefinitions(), array(array('name' => 'navigate_to_page', 'description' => 'Open a page', 'categories' => array('global'))));
+		$langs = new Translate('', $conf);
+		$langs->setDefaultLang('fr_FR');
+		$baseNames = array_column(aiCatalogFirstBaseTools($tools, 32000), 'name');
+		$flatten = static function (array $messages): array {
+			return array_merge($messages['history'], array(array('role' => 'user', 'text' => $messages['user'])));
+		};
+
+		$typed = 'ajoute au contact Jean Martin du tiers Devcamp son numéro de téléphone et son mail';
+		$preload = aiCatalogFirstPreload($tools, array('query' => $typed), $baseNames, $langs);
+		$objects = $preload['objects'];
+		sort($objects);
+		$this->assertSame(array('contacts', 'thirdparties'), $objects);
+		$this->assertContains('api_contacts_update', $preload['names'], 'The model must see the tool of the action in round 1');
+		$this->assertNotContains('navigate_to_page', $preload['names'], 'A tool of every round is not sent twice');
+		$this->assertNotNull($preload['load']);
+		$this->assertSame(aiLoadToolsAnswer($preload['objects'], array()), $preload['load']['answer']);
+		$this->assertStringContainsString('"name":"api_contacts_update"', $preload['load']['tools']);
+		$this->assertSame($preload, aiCatalogFirstPreload($tools, array('query' => $typed), $baseNames, $langs), 'Every round of the question preloads the same bytes');
+
+		$realShape = aiCatalogFirstPreload($tools, array('query' => 'ajoute à Jean Martin du tiers acme son numéro de téléphone 01 02 03 04 05 et son mail jean@example.com'), $baseNames, $langs);
+		$objects = $realShape['objects'];
+		sort($objects);
+		$this->assertSame(array('contacts', 'thirdparties'), $objects, 'The phone and the email also preload the objects having these fields');
+		$this->assertContains('api_contacts_update', $realShape['names']);
+
+		$none = array('objects' => array(), 'names' => array(), 'load' => null);
+		$this->assertSame($none, aiCatalogFirstPreload($tools, array('query' => 'bonjour'), $baseNames, $langs));
+		$this->assertSame($none, aiCatalogFirstPreload($tools, array('query' => 'factures, commandes, propositions commerciales, produits et contacts'), $baseNames, $langs), 'More objects than load_tools may ask: the catalog alone');
+		$conf->global->AI_DISABLE_TOOLS_BY_OBJECT = 1;
+		$disabled = aiCatalogFirstPreload($tools, array('query' => $typed), $baseNames, $langs);
+		unset($conf->global->AI_DISABLE_TOOLS_BY_OBJECT);
+		$this->assertSame($none, $disabled);
+
+		$past = array(array('role' => 'user', 'text' => 'liste les tiers'), array('role' => 'assistant', 'text' => 'Done: api_thirdparties_list returned []'));
+		$question = $typed."\n\n## Date\nCurrent date: 2026-11-28";
+		$withoutPreload = aiCatalogFirstMessages($past, $question, array(), array());
+		$this->assertSame($withoutPreload, aiCatalogFirstMessages($past, $question, aiCatalogFirstLoads(null, array(), array(), ''), array()), 'Nothing preloaded: same messages as before');
+
+		$round1 = aiCatalogFirstMessages($past, $question, aiCatalogFirstLoads($preload['load'], array(), array(), ''), array());
+		$this->assertSame($flatten($withoutPreload), array_slice($flatten($round1), 0, count($flatten($withoutPreload))));
+		$this->assertSame($preload['load']['tools'], $round1['user']);
+		$step2 = aiCatalogFirstMessages($past, $question, aiCatalogFirstLoads($preload['load'], array(), array(), ''), array('Done: api_contacts_list returned [{"id":5}]'));
+		$this->assertSame($flatten($round1), array_slice($flatten($step2), 0, count($flatten($round1))), 'A followup round extends the preloaded round 1');
+
+		$ordersMessage = aiCatalogFirstToolsMessage(array(array('name' => 'api_orders_list', 'description' => 'List orders', 'parameters' => array())));
+		$loads = aiCatalogFirstLoads($preload['load'], array('orders'), array(), $ordersMessage);
+		$this->assertSame(array($preload['load'], array('answer' => aiLoadToolsAnswer(array('orders'), array()), 'tools' => $ordersMessage)), $loads, 'The load_tools of the model comes after the preload');
+		$round2 = aiCatalogFirstMessages($past, $question, $loads, array());
+		$this->assertSame($flatten($round1), array_slice($flatten($round2), 0, count($flatten($round1))));
+		$this->assertSame($ordersMessage, $round2['user']);
+
+		$sentQuestions = array(aiSentQuestionKey(7, $typed) => array('message' => $question, 'objects' => $preload['objects']));
+		$stored = array_merge($past, array(array('role' => 'user', 'text' => $typed), array('role' => 'assistant', 'text' => '[api_contacts_update result] {"id":5}')));
+		$pastNext = aiCatalogFirstPastTurns($stored, $sentQuestions, 7, false, $tools, $baseNames);
+		$this->assertTrue($pastNext[3]['sent'], 'The replayed preload is sent as is, never masked again');
+		$questionNext = aiCatalogFirstMessages(array_map(static function (array $turn): array {
+			return array('role' => $turn['role'], 'text' => $turn['text']);
+		}, $pastNext), "et son mail ?\n\n## Date\nCurrent date: 2026-11-28", array(), array());
+		$this->assertSame($flatten($round1), array_slice($flatten($questionNext), 0, count($flatten($round1))), 'Question N+1 starts with the last round of a preloaded question N, byte for byte');
+		$unanswered = aiCatalogFirstPastTurns(array(array('role' => 'user', 'text' => $typed)), $sentQuestions, 7, false, $tools, $baseNames);
+		$this->assertSame(array('user', 'assistant', 'user', 'assistant'), array_column($unanswered, 'role'));
+		$this->assertSame(aiNoAnswerTurn(), end($unanswered)['text'], 'A preloaded question without answer still gets its fixed assistant turn, after the preload');
 	}
 
 	/**
@@ -690,9 +766,9 @@ class AiLibTest extends CommonClassTest
 		$this->assertSame($warmUpMessages, aiCatalogFirstWarmupMessages());
 
 		// The prompt of the warm-up must be an exact prefix of the prompt of the first question of any conversation.
-		$firstQuestion = aiCatalogFirstMessages(array(), "liste les tiers\n\n## Date\nCurrent date: 2026-11-28", '', '', array(), array(array('mime' => 'image/png', 'data' => 'iVBORw0KGgo=')));
+		$firstQuestion = aiCatalogFirstMessages(array(), "liste les tiers\n\n## Date\nCurrent date: 2026-11-28", array(), array(), array(array('mime' => 'image/png', 'data' => 'iVBORw0KGgo=')));
 		$this->assertSame($flatten($warmUpMessages), array_slice($firstQuestion['history'], 0, count($flatten($warmUpMessages))));
-		$withPastTurns = aiCatalogFirstMessages(array(array('role' => 'user', 'text' => 'bonjour'), array('role' => 'assistant', 'text' => 'Bonjour !')), 'et ensuite ?', '', '', array());
+		$withPastTurns = aiCatalogFirstMessages(array(array('role' => 'user', 'text' => 'bonjour'), array('role' => 'assistant', 'text' => 'Bonjour !')), 'et ensuite ?', array(), array());
 		$this->assertSame($flatten($warmUpMessages), array_slice($withPastTurns['history'], 0, count($flatten($warmUpMessages))));
 	}
 
@@ -723,7 +799,7 @@ class AiLibTest extends CommonClassTest
 		$typed = 'crée moi un contact jonathan lescaut sur devcamp';
 		$sent = $typed."\n\n## Date\nCurrent UTC date: 2026-11-28\n\n## Context\nPage context: thirdparty devcamp\n";
 		$past = aiCatalogFirstPastTurns(array(array('role' => 'user', 'text' => 'bonjour'), array('role' => 'assistant', 'text' => 'Bonjour !')), array(), 7);
-		$questionN = aiCatalogFirstMessages($past, $sent, '', '', array());
+		$questionN = aiCatalogFirstMessages($past, $sent, array(), array());
 
 		$this->assertSame(array(array('role' => 'user', 'text' => 'bonjour'), array('role' => 'assistant', 'text' => 'Bonjour !')), $past, 'A turn without its sent message stays as stored');
 		$this->assertSame(array(
@@ -734,19 +810,19 @@ class AiLibTest extends CommonClassTest
 		), aiCatalogFirstPastTurns(array(array('role' => 'user', 'text' => 'a'), array('role' => 'user', 'text' => 'b')), array(), 7), 'A question left without answer gets a fixed assistant turn: two user turns in a row do not extend the previous prompt');
 
 		$unanswered = array(array('role' => 'user', 'text' => 'a'));
-		$round1 = aiCatalogFirstMessages(aiCatalogFirstPastTurns($unanswered, array(), 7), $sent, '', '', array());
+		$round1 = aiCatalogFirstMessages(aiCatalogFirstPastTurns($unanswered, array(), 7), $sent, array(), array());
 		$withResult = aiCatalogFirstPastTurns(array_merge($unanswered, array(array('role' => 'assistant', 'text' => 'Done: api_thirdparties_list returned [{"id":3}]'))), array(), 7, true);
 		$result = array_pop($withResult);
-		$step2 = aiCatalogFirstMessages($withResult, $sent, '', '', array($result['text']));
+		$step2 = aiCatalogFirstMessages($withResult, $sent, array(), array($result['text']));
 		$this->assertSame($flatten($round1), array_slice($flatten($step2), 0, count($flatten($round1))), 'The result of a search is not the answer of the previous question: the search round still extends round 1');
-		$sentQuestions = array(aiSentQuestionKey(7, ' '.$typed.' ') => $sent);
+		$sentQuestions = array(aiSentQuestionKey(7, ' '.$typed.' ') => array('message' => $sent, 'objects' => array()));
 		$stored = array_merge($past, array(array('role' => 'user', 'text' => $typed), array('role' => 'assistant', 'text' => 'Done: api_contacts_create returned {"id":9}')));
 		$this->assertArrayNotHasKey('sent', aiCatalogFirstPastTurns($stored, $sentQuestions, 8)[2], 'The same question in another conversation was sent with another context');
 		$pastNext = aiCatalogFirstPastTurns($stored, $sentQuestions, 7);
 		$this->assertTrue($pastNext[2]['sent']);
 		$questionNext = aiCatalogFirstMessages(array_map(static function (array $turn): array {
 			return array('role' => $turn['role'], 'text' => $turn['text']);
-		}, $pastNext), "et son téléphone ?\n\n## Date\nCurrent UTC date: 2026-11-28", '', '', array());
+		}, $pastNext), "et son téléphone ?\n\n## Date\nCurrent UTC date: 2026-11-28", array(), array());
 		$this->assertSame($flatten($questionN), array_slice($flatten($questionNext), 0, count($flatten($questionN))), 'Question N+1 starts with the round-1 messages of question N, byte for byte');
 	}
 
@@ -764,12 +840,14 @@ class AiLibTest extends CommonClassTest
 		$sent = aiSentQuestions(false);
 		$this->assertCount(50, $sent, 'The session keeps the 50 last questions');
 		$this->assertArrayNotHasKey(aiSentQuestionKey(1, 'question 4'), $sent);
-		$this->assertSame('sent 5', reset($sent));
+		$this->assertSame(array('message' => 'sent 5', 'objects' => array()), reset($sent));
 
 		aiRememberSentQuestion(aiSentQuestionKey(1, 'question 5'), 'sent again 5', false, false);
 		$sent = aiSentQuestions(false);
 		$this->assertSame(aiSentQuestionKey(1, 'question 5'), array_key_last($sent), 'A question asked again moves to the end, it is not the next one dropped');
-		$this->assertSame('sent again 5', end($sent));
+		$this->assertSame('sent again 5', end($sent)['message']);
+		aiRememberSentQuestion(aiSentQuestionKey(1, 'preloaded'), 'sent', false, false, array('contacts'));
+		$this->assertSame(array('message' => 'sent', 'objects' => array('contacts')), aiSentQuestions(false)[aiSentQuestionKey(1, 'preloaded')]);
 
 		aiRememberSentQuestion(aiSentQuestionKey(1, 'masked'), 'sent', true, false);
 		aiRememberSentQuestion(aiSentQuestionKey(1, 'with a document'), 'sent', false, true);

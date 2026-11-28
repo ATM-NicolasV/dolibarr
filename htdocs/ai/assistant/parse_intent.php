@@ -678,26 +678,39 @@ try {
 		$conversationId = (int) ($data['conversation_id'] ?? 0);
 		$sentQuestionKey = aiSentQuestionKey($conversationId, (string) ($data['query'] ?? ''));
 		$sentHistory = (!empty($data['history']) && is_array($data['history'])) ? array_values($data['history']) : array();
+		// Bytes of the JSON of the tools over which only the catalog of objects is sent (aiSelectTools()), 0 for no budget
+		$toolsMaxSize = getDolGlobalInt('AI_ASSISTANT_TOOLS_MAX_SIZE', 32000);
+		$baseToolNames = array_column(aiCatalogFirstBaseTools($llmToolsBase, $toolsMaxSize), 'name');
 		if ($appendOnlyContext) {
 			// The result of the search of a followup round is the last turn: it does not move the window.
 			$sentHistory = array_slice($sentHistory, aiAppendOnlyHistoryStart(count($sentHistory) - ($isFollowup ? 1 : 0), aiChatContextMaxMessages()));
-			$histTurns = aiCatalogFirstPastTurns(aiChatHistoryTurns($db, $user, $sentHistory), aiSentQuestions($guard !== null), $conversationId, $isFollowup);
+			$storedTurns = aiChatHistoryTurns($db, $user, $sentHistory);
+			$histTurns = aiCatalogFirstPastTurns($storedTurns, aiSentQuestions($guard !== null), $conversationId, $isFollowup, $llmToolsBase, $baseToolNames);
 		} else {
-			$histTurns = aiChatHistoryTurns($db, $user, array_slice($sentHistory, -aiChatContextMaxMessages()));
+			$storedTurns = aiChatHistoryTurns($db, $user, array_slice($sentHistory, -aiChatContextMaxMessages()));
+			$histTurns = $storedTurns;
 		}
 
 		// Set by the chat after a load_tools answer, for every round of the question
 		$loadedObjects = aiLoadToolsObjects($data['objects'] ?? null, $llmToolsBase, false);
 		$loadedTools = aiLoadToolsNames($data['tools'] ?? null, $llmToolsBase, false);
-		// Bytes of the JSON of the tools over which only the catalog of objects is sent (aiSelectTools()), 0 for no budget
-		$toolsMaxSize = getDolGlobalInt('AI_ASSISTANT_TOOLS_MAX_SIZE', 32000);
+		$preload = array('objects' => array(), 'names' => array(), 'load' => null);
+		if ($catalogFirst && !$isWarmUp) {
+			// Every round of the question must preload the same tools: the search result of a followup round is left out.
+			$preload = aiCatalogFirstPreload($llmToolsBase, array(
+				'query' => $queryForIntent,
+				'element' => $aiPageContextElement,
+				'turns' => $isFollowup ? array_slice($storedTurns, 0, -1) : $storedTurns,
+				'latin' => !isComplexScript($queryForIntent),
+			), $baseToolNames, $langs);
+		}
 		$detectedCategories = classifyIntentUniversal($queryForIntent, $langs);
 		$toolSelection = aiSelectTools($llmToolsBase, array(
 			'query' => $queryForIntent,
 			'element' => $aiPageContextElement,
 			'turns' => $histTurns,
 			'latin' => !isComplexScript($queryForIntent),
-			'requested' => $loadedObjects,
+			'requested' => array_values(array_unique(array_merge($preload['objects'], $loadedObjects))),
 			'requested_tools' => $loadedTools,
 			'catalog_first' => $catalogFirst
 		), $detectedCategories, $toolsMaxSize, $langs);
@@ -726,7 +739,7 @@ try {
 		if ($query == '/tools') {
 			// Then the tools as sent to the LLM, one folded block per tool, its
 			// parameters as indented JSON.
-			$s .= '<div><strong>Selection</strong> <span class="small">mode '.dol_escape_htmltag($toolSelection['mode']).', objects: '.dol_escape_htmltag(implode(', ', $toolSelection['objects']) ?: '-').'</span></div>';
+			$s .= '<div><strong>Selection</strong> <span class="small">mode '.dol_escape_htmltag($toolSelection['mode']).', objects: '.dol_escape_htmltag(implode(', ', $toolSelection['objects']) ?: '-').', preloaded objects: '.dol_escape_htmltag(implode(', ', $preload['objects']) ?: '-').'</span></div>';
 			$s .= '<strong>Tools sent to the LLM ('.count($toolsForLLM).')</strong>';
 			foreach ($toolsForLLM as $toolDef) {
 				$toolName = (string) ($toolDef['name'] ?? '');
@@ -782,20 +795,19 @@ try {
 		if (getDolGlobalString('AI_ASSISTANT_DISABLE_TOOLS')) {
 			$toolsForLLM = array();
 		} elseif ($catalogFirst || $toolsMaxSize > 0) {
-			$catalogPrompt = aiToolsCatalogPrompt($llmToolsBase, $catalogFirst, $catalogFirst ? array_column(aiCatalogFirstBaseTools($llmToolsBase, $toolsMaxSize), 'name') : array());
+			$catalogPrompt = aiToolsCatalogPrompt($llmToolsBase, $catalogFirst, $catalogFirst ? $baseToolNames : array());
 			$systemPrompt .= $catalogPrompt;
 		}
 
 		$catalogFirstToolsMessage = '';
 		if ($catalogFirst) {
 			// The system prompt stays the same for the whole conversation: only the tools of every round are in it, the tools asked come in a message.
-			$baseToolNames = array_column(aiCatalogFirstBaseTools($llmToolsBase, $toolsMaxSize), 'name');
 			$askedToolsForLLM = array();
 			$baseToolsForLLM = array();
 			foreach ($toolsForLLM as $toolForLLM) {
 				if (in_array($toolForLLM['name'] ?? '', $baseToolNames, true)) {
 					$baseToolsForLLM[] = $toolForLLM;
-				} else {
+				} elseif (!in_array($toolForLLM['name'] ?? '', $preload['names'], true)) {
 					$askedToolsForLLM[] = $toolForLLM;
 				}
 			}
@@ -966,7 +978,7 @@ try {
 						if ($histBudget < 0) {
 							break;
 						}
-						$history[] = array('role' => 'user', 'text' => $turn['text']);
+						$history[] = array('role' => $turn['role'], 'text' => $turn['text']);
 						continue;
 					}
 					$htext = preg_replace('/__FILE_ATTACHMENT__\[[^\]]*\]::[^\s]+/', '[attachment removed]', $turn['text']);
@@ -1101,7 +1113,7 @@ try {
 			}
 			$attachments = $attachmentsForModel;	// Only what is sent, for the error messages below
 			// Releases the session lock during the long AI call: $_SESSION changes after this line are not saved unless the session is reopened.
-			$roundMessages = static function (string $question, array $files) use ($catalogFirst, $history, $isFollowup, $loadedObjects, $loadedTools, $catalogFirstToolsMessage, $adapterType): array {
+			$roundMessages = static function (string $question, array $files) use ($catalogFirst, $history, $isFollowup, $preload, $loadedObjects, $loadedTools, $catalogFirstToolsMessage, $adapterType): array {
 				if (!$catalogFirst) {
 					return array('history' => $history, 'user' => $question, 'attachments' => $files);
 				}
@@ -1111,15 +1123,15 @@ try {
 				if ($isFollowup && !empty($pastTurns) && end($pastTurns)['role'] === 'assistant') {
 					$results = preg_split('/\n(?=Done: \S+ returned )/', array_pop($pastTurns)['text']);
 				}
-				$loadToolsAnswer = $catalogFirstToolsMessage !== '' ? aiLoadToolsAnswer($loadedObjects, $loadedTools) : '';
+				$loads = aiCatalogFirstLoads($preload['load'], $loadedObjects, $loadedTools, $catalogFirstToolsMessage);
 				// Only the OpenAI compatible adapter sends the files of a past turn.
 				if ($adapterType !== 'openai') {
-					return array_merge(aiCatalogFirstMessages($pastTurns, $question, $loadToolsAnswer, $catalogFirstToolsMessage, $results), array('attachments' => $files));
+					return array_merge(aiCatalogFirstMessages($pastTurns, $question, $loads, $results), array('attachments' => $files));
 				}
-				return aiCatalogFirstMessages($pastTurns, $question, $loadToolsAnswer, $catalogFirstToolsMessage, $results, $files);
+				return aiCatalogFirstMessages($pastTurns, $question, $loads, $results, $files);
 			};
 			if ($appendOnlyContext) {
-				aiRememberSentQuestion($sentQuestionKey, $query.$promptTail, $guard !== null, !empty($aiDocuments['blocks']));
+				aiRememberSentQuestion($sentQuestionKey, $query.$promptTail, $guard !== null, !empty($aiDocuments['blocks']), $preload['objects']);
 			}
 			$sessionReleased = session_write_close();
 			$messages = $roundMessages($query.$promptTail, $attachmentsForModel);
