@@ -26,6 +26,7 @@ use Luracast\Restler\RestException;
 require_once DOL_DOCUMENT_ROOT.'/projet/class/task.class.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/date.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/class/timespent.class.php';
+require_once DOL_DOCUMENT_ROOT.'/core/lib/company.lib.php';
 
 /**
  * API class for projects
@@ -106,6 +107,7 @@ class Tasks extends DolibarrApi
 	 * Get a list of tasks
 	 *
 	 * @since	5.0.0	Initial implementation
+	 * @since	25.0.0	Parameter count
 	 *
 	 * @param	string			$sortfield			Sort field
 	 * @param	string			$sortorder			Sort order
@@ -114,11 +116,13 @@ class Tasks extends DolibarrApi
 	 * @param	string			$sqlfilters			Other criteria to filter answers separated by a comma. Syntax example "(t.ref:like:'SO-%') and (t.date_creation:>:'20160101')"
 	 * @param	string			$properties			Restrict the data returned to these properties. Ignored if empty. Comma separated list of properties names
 	 * @param	bool			$pagination_data	If this parameter is set to true the response will include pagination data. Default value is false. Page starts from 0
+	 * @param	int				$includetimespent	0=Return only task. 1=Include a summary of time spent, 2=Include details of time spent lines
+	 * @param	int				$count				Set to 1 to return only the number of records matching the filters, as an array with the key 'count', instead of the list of records (limit and page are then ignored)
 	 * @return	array								Array of project objects
-	 * @phan-return Task[]
-	 * @phpstan-return Task[]
+	 * @phan-return Task[]|array{count:int}
+	 * @phpstan-return Task[]|array{count:int}
 	 */
-	public function index($sortfield = "t.rowid", $sortorder = 'ASC', $limit = 100, $page = 0, $sqlfilters = '', $properties = '', $pagination_data = false)
+	public function index($sortfield = "t.rowid", $sortorder = 'ASC', $limit = 100, $page = 0, $sqlfilters = '', $properties = '', $pagination_data = false, $includetimespent = 0, $count = 0)
 	{
 		global $db, $conf;
 
@@ -148,9 +152,9 @@ class Tasks extends DolibarrApi
 		// Search on sale representative
 		if ($search_sale && $search_sale != '-1') {
 			if ($search_sale == -2) {
-				$sql .= " AND NOT EXISTS (SELECT sc.fk_soc FROM " . MAIN_DB_PREFIX . "societe_commerciaux as sc WHERE sc.fk_soc = p.fk_soc)";
+				$sql .= " AND ".getSalesRepresentativeSqlFilter('p.fk_soc', 0, 1);
 			} elseif ($search_sale > 0) {
-				$sql .= " AND EXISTS (SELECT sc.fk_soc FROM " . MAIN_DB_PREFIX . "societe_commerciaux as sc WHERE sc.fk_soc = p.fk_soc AND sc.fk_user = " . ((int) $search_sale) . ")";
+				$sql .= " AND ".getSalesRepresentativeSqlFilter('p.fk_soc', (int) $search_sale);
 			}
 		}
 		// Add sql filters
@@ -164,6 +168,11 @@ class Tasks extends DolibarrApi
 
 		//this query will return total tasks with the filters given
 		$sqlTotals = str_replace('SELECT t.rowid', 'SELECT count(t.rowid) as total', $sql);
+
+		// Return only the number of records matching the filters
+		if ($count) {
+			return $this->_getCountOfRecords($sql);
+		}
 
 		$sql .= $this->db->order($sortfield, $sortorder);
 		if ($limit) {
@@ -186,6 +195,12 @@ class Tasks extends DolibarrApi
 				$obj = $this->db->fetch_object($result);
 				$task_static = new Task($this->db);
 				if ($task_static->fetch($obj->rowid)) {
+					if ($includetimespent == 1) {
+						$task_static->getSummaryOfTimeSpent(0);
+					}
+					if ($includetimespent == 2) {
+						$task_static->fetchTimeSpentOnTask();
+					}
 					$obj_ret[] = $this->_filterObjectProperties($this->_cleanObjectDatas($task_static), $properties);
 				}
 				$i++;
@@ -206,7 +221,7 @@ class Tasks extends DolibarrApi
 			$obj_ret['pagination'] = [
 				'total' => (int) $total,
 				'page' => $page, //count starts from 0
-				'page_count' => ceil((int) $total / $limit),
+				'page_count' => ($limit > 0 ? (int) ceil((int) $total / $limit) : 1),
 				'limit' => $limit
 			];
 		}
@@ -560,7 +575,7 @@ class Tasks extends DolibarrApi
 		if ($this->task->update(DolibarrApiAccess::$user) > 0) {
 			return $this->get($id);
 		} else {
-			throw new RestException(500, $this->task->error);
+			throw new RestException(500, $this->task->errorsToString());
 		}
 	}
 
@@ -591,7 +606,7 @@ class Tasks extends DolibarrApi
 		}
 
 		if ($this->task->delete(DolibarrApiAccess::$user) <= 0) {
-			throw new RestException(500, 'Error when delete task : ' . $this->task->error);
+			throw new RestException(500, 'Error when delete task : ' . $this->task->errorsToString());
 		}
 
 		return array(
@@ -633,7 +648,7 @@ class Tasks extends DolibarrApi
 
 		$timespent = new TimeSpent($this->db);
 		$timeresult = $timespent->fetch($timespent_id);
-		if (!$timeresult ) {
+		if ($timeresult <= 0 || $timespent->elementtype !== 'task' || $timespent->fk_element != $this->task->id) {
 			throw new RestException(404, 'Timespent with id='.$timespent_id.' not found');
 		}
 		if (!DolibarrApi::_checkAccessToResource('time', $timespent->id)) {
@@ -651,7 +666,7 @@ class Tasks extends DolibarrApi
 	 * @since	5.0.0	Initial implementation
 	 *
 	 * @param   int         	$id                 Task ID
-	 * @param   datetime|string	$date               Date (YYYY-MM-DD HH:MI:SS in GMT)
+	 * @param   datetime    	$date               Date (YYYY-MM-DD HH:MI:SS in GMT)
 	 * @phan-param string $date
 	 * @param   int         	$duration           Duration in seconds (3600 = 1h)
 	 * @param   int         	$product_id         The product id that is used, default is null
@@ -703,7 +718,7 @@ class Tasks extends DolibarrApi
 			throw new RestException(304, 'Error nothing done. May be object is already validated');
 		}
 		if ($result < 0) {
-			throw new RestException(500, 'Error when adding time: ' . $this->task->error);
+			throw new RestException(500, 'Error when adding time: ' . $this->task->errorsToString());
 		}
 
 		return array(
@@ -761,7 +776,7 @@ class Tasks extends DolibarrApi
 			throw new RestException(304, 'Error nothing done.');
 		}
 		if ($result < 0) {
-			throw new RestException(500, 'Error when updating time spent: ' . $this->task->error);
+			throw new RestException(500, 'Error when updating time spent: ' . $this->task->errorsToString());
 		}
 
 		return array(
@@ -798,7 +813,7 @@ class Tasks extends DolibarrApi
 		}
 
 		if ($this->task->delTimeSpent(DolibarrApiAccess::$user, 0) < 0) {
-			throw new RestException(500, 'Error when deleting time spent: ' . $this->task->error);
+			throw new RestException(500, 'Error when deleting time spent: ' . $this->task->errorsToString());
 		}
 
 		return array(
@@ -870,7 +885,6 @@ class Tasks extends DolibarrApi
 		unset($object->country_code);
 
 		unset($object->weekWorkLoad);
-		unset($object->weekWorkLoad);
 
 		//unset($object->lines);            // for task we use timespent_lines, but for project we use lines
 
@@ -929,7 +943,6 @@ class Tasks extends DolibarrApi
 		unset($object->country_id);
 		unset($object->country_code);
 
-		unset($object->weekWorkLoad);
 		unset($object->weekWorkLoad);
 
 		unset($object->actiontypecode);
@@ -1108,7 +1121,7 @@ class Tasks extends DolibarrApi
 
 		$result = $this->task->add_contact($fk_socpeople, $type_contact, $source, $notrigger);
 		if ($result <= 0) {
-			throw new RestException(500, 'Error : ' . $this->task->error);
+			throw new RestException(500, 'Error : ' . $this->task->errorsToString());
 		}
 
 		$result = $this->task->fetch($id);

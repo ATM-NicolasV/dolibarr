@@ -45,8 +45,8 @@ $algo = 'sha256';
 
 require_once $path."../../htdocs/master.inc.php";
 require_once DOL_DOCUMENT_ROOT."/core/lib/files.lib.php";
-require_once DOL_DOCUMENT_ROOT."/blockedlog/versionmod.inc.php";
-/** @var array $arrayofunalterablefiles */
+require_once DOL_DOCUMENT_ROOT."/blockedlogcert/versionmod.inc.php";
+/** @var array<array{dir:string,file:string,regextoinclude?:string,regextoexclude?:string}> $arrayofunalterablefiles */
 
 
 /*
@@ -58,6 +58,7 @@ $includeconstants = array();
 $buildzip = 0;
 $release = '';
 $checklock = '';
+$checksource = '';
 
 print '***** '.$script_file.' *****'."\n";
 
@@ -88,6 +89,7 @@ $arrayoflockedscopes = array(
 );
 
 
+$argc = count($argv);	// $argc and $argv are defined in CLI mode only ($argv is tested above)
 $i = 0;
 $result = array();
 while ($i < $argc) {
@@ -419,12 +421,12 @@ foreach ($arrayofunalterablefiles as $entry) {
 			exit(1);
 		}
 		if ($newdir != $dir) {
-			//if ($needtoclose) {
-			if ($release) {
-				fputs($fp, '  </dir>'."\n");
-			}
+			if ($needtoclose) {
+				if ($release) {
+					fputs($fp, '  </dir>'."\n");
+				}
 				$needtoclose = 0;
-			//}
+			}
 			if ($release) {
 				fputs($fp, '  <dir name="'.$newdir.'">'."\n");
 			}

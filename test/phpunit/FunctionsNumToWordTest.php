@@ -23,14 +23,16 @@
  *      \remarks    To run this script as CLI:  phpunit FunctionsNumToWordTest.php
  */
 
-global $conf,$user,$langs,$db;
+global $conf,$user,$langs,$db,$mysoc;
 //define('TEST_DB_FORCE_TYPE','mysql');	// This is to force using mysql driver
 
-require_once dirname(__FILE__).'/../../htdocs/master.inc.php';
-require_once dirname(__FILE__).'/../../htdocs/core/lib/functionsnumtoword.lib.php';
+if (!defined('NOREQUIREDB')) {
+	define('NOREQUIREDB', '1');
+}
 require_once dirname(__FILE__).'/CommonClassTest.class.php';
+require_once dirname(__FILE__).'/../../htdocs/core/lib/functionsnumtoword.lib.php';
 
-if (empty($user->id)) {
+if (empty($user->id) && is_object($db)) {
 	print "Load permissions for admin user nb 1\n";
 	$user->fetch(1);
 	$user->loadRights();
@@ -60,6 +62,8 @@ class FunctionsNumToWordTest extends CommonClassTest
 	 */
 	protected function setUp(): void
 	{
+		parent::setUp();
+
 		global $conf, $user, $langs, $db;
 		$conf = $this->savconf;
 		$user = $this->savuser;
@@ -69,18 +73,23 @@ class FunctionsNumToWordTest extends CommonClassTest
 		$langs->setDefaultLang('fr_FR');
 		$langs->load('main');
 
+		if (isModEnabled('numberwords')) {
+			print __METHOD__." module numberwords must NOT be enabled.\n";
+			die(1);
+		}
+
 		// Traditional spelling (pre-1990) is the default
 		unset($conf->global->CONVERT_TO_WORD_FR);
 	}
 
 	/**
-	 * Data provider: integer => expected French words (traditional, pre-1990 spelling).
+	 * Map of integer => expected French words (traditional, pre-1990 spelling).
 	 *
-	 * @return array<string, array{0:int, 1:string}>
+	 * @return array<int, string>
 	 */
 	public function providerFrenchIntegersTraditional()
 	{
-		$map = array(
+		return array(
 			0 => 'zéro', 1 => 'un', 2 => 'deux', 3 => 'trois', 4 => 'quatre', 5 => 'cinq',
 			6 => 'six', 7 => 'sept', 8 => 'huit', 9 => 'neuf', 10 => 'dix', 11 => 'onze',
 			12 => 'douze', 13 => 'treize', 14 => 'quatorze', 15 => 'quinze', 16 => 'seize',
@@ -117,24 +126,18 @@ class FunctionsNumToWordTest extends CommonClassTest
 			1000000000 => 'un milliard', 2000000000 => 'deux milliards',
 			1000000000000 => 'un billion',
 		);
-		$data = array();
-		foreach ($map as $n => $expected) {
-			$data[(string) $n] = array($n, $expected);
-		}
-		return $data;
 	}
 
 	/**
 	 * Test dolConvertIntToFrenchWords() with the traditional (pre-1990) spelling.
 	 *
-	 * @param	int		$number		Integer to convert
-	 * @param	string	$expected	Expected French words
 	 * @return	void
-	 * @dataProvider providerFrenchIntegersTraditional
 	 */
-	public function testDolConvertIntToFrenchWordsTraditional($number, $expected)
+	public function testDolConvertIntToFrenchWordsTraditional()
 	{
-		$this->assertSame($expected, dolConvertIntToFrenchWords($number, false), "Conversion failed for $number");
+		foreach ($this->providerFrenchIntegersTraditional() as $number => $expected) {
+			$this->assertSame($expected, dolConvertIntToFrenchWords($number, false), "Conversion failed for $number");
+		}
 	}
 
 	/**
@@ -220,6 +223,34 @@ class FunctionsNumToWordTest extends CommonClassTest
 			dol_convertToWord(143360.70, $langs, '', true)
 		);
 		unset($conf->global->CONVERT_TO_WORD_FR);
+	}
+
+	/**
+	 * Test the currency word of a French amount: a currency code is written with its French name,
+	 * in lower case and agreed in number (singular for 0 and 1, plural otherwise).
+	 *
+	 * @return	void
+	 */
+	public function testDolConvertToWordFrenchCurrencyAgreement()
+	{
+		global $conf, $langs;
+
+		$this->assertSame('un euro', dol_convertToWord(1, $langs, 'EUR', true));
+		$this->assertSame('un euro et un centime', dol_convertToWord(1.01, $langs, 'EUR', true));
+		$this->assertSame('zéro euro et cinquante centimes', dol_convertToWord(0.50, $langs, 'EUR', true));
+		$this->assertSame('dix euros et cinquante-six centimes', dol_convertToWord(10.56, $langs, 'EUR', true));
+		$this->assertSame('deux mille dollars US', dol_convertToWord(2000, $langs, 'USD', true));
+
+		// The label of the main currency, as given by the CERFA donation receipt, gets the same agreement
+		$savcurrency = $conf->currency;
+		$conf->currency = 'EUR';
+		$langs->load('dict');
+		$this->assertSame('un euro', dol_convertToWord(1, $langs, $langs->transnoentitiesnoconv('CurrencyEUR'), true));
+		$this->assertSame('dix euros', dol_convertToWord(10, $langs, $langs->transnoentitiesnoconv('CurrencyEUR'), true));
+		$conf->currency = $savcurrency;
+
+		// Any other text is kept as given
+		$this->assertSame('deux dirhams', dol_convertToWord(2, $langs, 'dirhams', true));
 	}
 
 	/**
